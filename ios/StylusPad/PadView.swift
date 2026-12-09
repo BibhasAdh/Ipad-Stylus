@@ -42,7 +42,18 @@ final class PadView: UIView, UIPencilInteractionDelegate {
         let pencil = UIPencilInteraction()
         pencil.delegate = self
         addInteraction(pencil)
+
+        // ProMotion iPads drop to a low refresh rate when nothing animates, and touches are delivered
+        // once per display frame. Asking for 120 Hz keeps touch delivery (and our sending) at 120 Hz.
+        let link = CADisplayLink(target: DisplayLinkTarget(), selector: #selector(DisplayLinkTarget.tick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
+
+    private var displayLink: CADisplayLink?
+
+    deinit { displayLink?.invalidate() }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
@@ -73,17 +84,17 @@ final class PadView: UIView, UIPencilInteractionDelegate {
         ink.opacity = 1
         inkPath.removeAllPoints()
         inkPath.move(to: touch.location(in: self))
-        send(.down, touch)
+        sender?.send(makeSample(.down, touch))
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = pencilTouch, touches.contains(touch) else { return }
         // Coalesced touches carry every 240 Hz sample, not just one per display frame.
-        let samples = event?.coalescedTouches(for: touch) ?? [touch]
-        for t in samples {
-            send(.move, t)
-            inkPath.addLine(to: t.location(in: self))
-        }
+        // They go out as one datagram, each stamped with its own capture time, so the host can replay
+        // them evenly spaced.
+        let touches = event?.coalescedTouches(for: touch) ?? [touch]
+        sender?.send(touches.map { makeSample(.move, $0) })
+        for t in touches { inkPath.addLine(to: t.location(in: self)) }
         ink.path = inkPath.cgPath
     }
 
@@ -97,8 +108,7 @@ final class PadView: UIView, UIPencilInteractionDelegate {
 
     private func endStroke(_ touches: Set<UITouch>) {
         guard let touch = pencilTouch, touches.contains(touch) else { return }
-        send(.move, touch)
-        send(.up, touch)
+        sender?.send([makeSample(.move, touch), makeSample(.up, touch)])
         pencilTouch = nil
         fadeInk()
 
@@ -106,17 +116,19 @@ final class PadView: UIView, UIPencilInteractionDelegate {
         let liftTime = Date()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, self.pencilTouch == nil, self.lastHoverTime < liftTime else { return }
-            self.sender?.send(.init(kind: .out, x: 0, y: 0, pressure: 0, tiltX: 0, tiltY: 0, eraser: self.eraser))
+            self.sender?.send(.init(kind: .out, eraser: self.eraser))
         }
     }
 
-    private func send(_ kind: PenSender.Kind, _ touch: UITouch) {
+    private func makeSample(_ kind: PenSender.Kind, _ touch: UITouch) -> PenSender.Sample {
         let p = touch.preciseLocation(in: self)
         let max = touch.maximumPossibleForce
         let force = max > 0 ? touch.force / max : 0.5
         let pressure = kind == .up ? 0 : UInt16((min(Swift.max(force, 0), 1) * 1024).rounded())
         let (tx, ty) = tilt(altitude: touch.altitudeAngle, azimuth: touch.azimuthAngle(in: self))
-        sender?.send(sample(kind, at: p, pressure: pressure, tiltX: tx, tiltY: ty))
+        var s = sample(kind, at: p, pressure: pressure, tiltX: tx, tiltY: ty, time: touch.timestamp)
+        s.captured = true
+        return s
     }
 
     // MARK: - Hover (iPad Pro M2 and later)
@@ -130,9 +142,10 @@ final class PadView: UIView, UIPencilInteractionDelegate {
             if #available(iOS 16.4, *) {
                 (tx, ty) = tilt(altitude: g.altitudeAngle, azimuth: g.azimuthAngle(in: self))
             }
-            sender?.send(sample(.hover, at: g.location(in: self), pressure: 0, tiltX: tx, tiltY: ty))
+            sender?.send(sample(.hover, at: g.location(in: self), pressure: 0, tiltX: tx, tiltY: ty,
+                                time: CACurrentMediaTime()))
         case .ended, .cancelled, .failed:
-            sender?.send(.init(kind: .out, x: 0, y: 0, pressure: 0, tiltX: 0, tiltY: 0, eraser: eraser))
+            sender?.send(.init(kind: .out, eraser: eraser))
         default:
             break
         }
@@ -147,11 +160,13 @@ final class PadView: UIView, UIPencilInteractionDelegate {
 
     // MARK: - Helpers
 
-    private func sample(_ kind: PenSender.Kind, at p: CGPoint, pressure: UInt16, tiltX: Int8, tiltY: Int8) -> PenSender.Sample {
+    private func sample(_ kind: PenSender.Kind, at p: CGPoint, pressure: UInt16, tiltX: Int8, tiltY: Int8,
+                        time: TimeInterval) -> PenSender.Sample {
         let r = activeRect.width > 0 ? activeRect : bounds
         let x = Float(min(max((p.x - r.minX) / r.width, 0), 1))
         let y = Float(min(max((p.y - r.minY) / r.height, 0), 1))
-        return .init(kind: kind, x: x, y: y, pressure: pressure, tiltX: tiltX, tiltY: tiltY, eraser: eraser)
+        return .init(kind: kind, x: x, y: y, pressure: pressure, tiltX: tiltX, tiltY: tiltY, eraser: eraser,
+                     timestamp: time)
     }
 
     /// UIKit gives altitude (0 = flat, π/2 = upright) and azimuth (direction the pencil leans, in the view's
@@ -171,6 +186,12 @@ final class PadView: UIView, UIPencilInteractionDelegate {
         ink.opacity = 0
         ink.add(fade, forKey: "fade")
     }
+}
+
+/// The display link only exists to hold the frame rate up; it has nothing to draw.
+/// A separate target avoids the link retaining the view.
+private final class DisplayLinkTarget: NSObject {
+    @objc func tick() {}
 }
 
 struct PadRepresentable: UIViewRepresentable {

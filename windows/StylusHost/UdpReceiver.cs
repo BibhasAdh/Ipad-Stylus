@@ -5,42 +5,39 @@ using System.Net.Sockets;
 namespace StylusHost;
 
 /// <summary>
-/// Wire protocol (little-endian). Keep in sync with ios/StylusPad/PenSender.swift.
+/// Wire protocol v2 (little-endian). Keep in sync with ios/StylusPad/PenSender.swift.
 ///
-/// iPad -> PC, 24 bytes:
-///   0  u16 magic 0x5053 ("SP")   2 u8 version (1)   3 u8 type
-///   4  u32 seq
-///   8  f32 x (0..1)   12 f32 y (0..1)       relative to the pad's active area
-///   16 u16 pressure (0..1024)
-///   18 i8 tiltX   19 i8 tiltY              degrees
-///   20 u8 flags (bit0 eraser, bit1 barrel)  21..23 reserved
-///   type: 0 hover, 1 down, 2 move, 3 up, 4 out of range, 5 hello (keepalive)
+/// iPad -> PC: 8-byte header followed by `count` 20-byte samples (all coalesced samples of one frame).
+///   header: 0 u16 magic 0x5053 ("SP")   2 u8 version (2)   3 u8 count   4 u32 seq
+///   sample: 0 u8 kind (0 hover, 1 down, 2 move, 3 up, 4 out of range, 5 hello)
+///           1 u8 flags (bit0 eraser, bit7 timestamp is the hardware capture time)
+///           2 i8 tiltX   3 i8 tiltY   (degrees)
+///           4 f32 x   8 f32 y         (0..1 across the pad's active area)
+///           12 u16 pressure (0..1024)   14 u16 reserved
+///           16 u32 timestamp, microseconds on the iPad's clock (wraps)
 ///
-/// PC -> iPad, 8 bytes, sent in reply to hello:
+/// PC -> iPad, 8 bytes, in reply to each datagram containing a hello:
 ///   0 u16 magic   2 u8 version   3 u8 type 0x80   4 u16 monitor width   6 u16 monitor height
 /// </summary>
 public sealed class UdpReceiver
 {
     public const ushort Magic = 0x5053;
-    public const byte Version = 1;
-
-    const byte TypeHover = 0, TypeDown = 1, TypeMove = 2, TypeUp = 3, TypeOut = 4, TypeHello = 5;
+    public const byte Version = 2;
+    const int HeaderSize = 8, SampleSize = 20;
     const byte TypeHelloReply = 0x80;
 
-    readonly PenInjector _pen;
+    readonly PenPacer _pacer;
     readonly MonitorRect _monitor;
     readonly int _port;
-    readonly object _lock = new();
 
     uint _lastSeq;
     long _lastPacketTicks;
-    long _lastPenPacketTicks;
-    bool _eraser;
     IPEndPoint? _client;
+    bool _warnedVersion;
 
-    public UdpReceiver(PenInjector pen, MonitorRect monitor, int port)
+    public UdpReceiver(PenPacer pacer, MonitorRect monitor, int port)
     {
-        _pen = pen;
+        _pacer = pacer;
         _monitor = monitor;
         _port = port;
     }
@@ -52,8 +49,7 @@ public sealed class UdpReceiver
         const int SIO_UDP_CONNRESET = -1744830452;
         udp.Client.IOControl(SIO_UDP_CONNRESET, new byte[] { 0 }, null);
 
-        using var watchdog = new Timer(_ => Watchdog(), null, 50, 50);
-
+        var samples = new List<PenSample>(64);
         while (!ct.IsCancellationRequested)
         {
             UdpReceiveResult r;
@@ -61,64 +57,68 @@ public sealed class UdpReceiver
             catch (OperationCanceledException) { break; }
             catch (SocketException) { continue; }
 
-            var reply = Handle(r.Buffer, r.RemoteEndPoint);
-            if (reply != null)
+            samples.Clear();
+            if (!Parse(r.Buffer, r.RemoteEndPoint, samples, out bool hello))
+                continue;
+
+            if (samples.Count > 0) _pacer.Add(samples);
+            if (hello)
             {
-                try { await udp.SendAsync(reply, r.RemoteEndPoint, ct); } catch (SocketException) { }
+                try { await udp.SendAsync(HelloReply(), r.RemoteEndPoint, ct); } catch (SocketException) { }
             }
         }
-
-        lock (_lock) _pen.Leave(_eraser);
     }
 
-    byte[]? Handle(byte[] b, IPEndPoint from)
+    bool Parse(byte[] b, IPEndPoint from, List<PenSample> samples, out bool hello)
     {
-        if (b.Length < 24 || BinaryPrimitives.ReadUInt16LittleEndian(b) != Magic || b[2] != Version)
-            return null;
+        hello = false;
+        if (b.Length < HeaderSize || BinaryPrimitives.ReadUInt16LittleEndian(b) != Magic)
+            return false;
+        if (b[2] != Version)
+        {
+            if (!_warnedVersion)
+                Console.WriteLine($"\nThe iPad app speaks protocol v{b[2]}, this host v{Version}: update {(b[2] < Version ? "the iPad app" : "StylusHost")}.");
+            _warnedVersion = true;
+            return false;
+        }
 
-        byte type = b[3];
+        int count = b[3];
+        if (b.Length < HeaderSize + count * SampleSize) return false;
         uint seq = BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(4));
         long now = Environment.TickCount64;
 
-        lock (_lock)
+        if (_client == null || !_client.Equals(from))
         {
-            if (_client == null || !_client.Equals(from))
-            {
-                Console.WriteLine($"iPad connected from {from.Address}");
-                _client = from;
-                _lastSeq = seq - 1; // new sender: accept whatever sequence it is on
-            }
-
-            // Drop duplicates and stale packets. A big backwards jump or a long gap means the app restarted.
-            bool restarted = now - _lastPacketTicks > 2000 || unchecked(_lastSeq - seq) > 100_000;
-            if (!restarted && unchecked((int)(seq - _lastSeq)) <= 0)
-                return null;
-            _lastSeq = seq;
-            _lastPacketTicks = now;
-
-            if (type == TypeHello)
-                return HelloReply();
-
-            float nx = BinaryPrimitives.ReadSingleLittleEndian(b.AsSpan(8));
-            float ny = BinaryPrimitives.ReadSingleLittleEndian(b.AsSpan(12));
-            uint pressure = Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(16)), (ushort)1024);
-            int tiltX = (sbyte)b[18];
-            int tiltY = (sbyte)b[19];
-            _eraser = (b[20] & 1) != 0;
-            bool barrel = (b[20] & 2) != 0;
-            var (x, y) = MonitorMapper.Map(_monitor, nx, ny);
-            _lastPenPacketTicks = now;
-
-            switch (type)
-            {
-                case TypeHover: _pen.Hover(x, y, tiltX, tiltY, _eraser); break;
-                case TypeDown:
-                case TypeMove: _pen.Contact(x, y, pressure, tiltX, tiltY, _eraser, barrel); break;
-                case TypeUp: _pen.Lift(_eraser); break;
-                case TypeOut: _pen.Leave(_eraser); break;
-            }
+            Console.WriteLine($"\niPad connected from {from.Address}");
+            _client = from;
+            _lastSeq = seq - 1; // new sender: accept whatever sequence it is on
         }
-        return null;
+
+        // Drop duplicates and stale datagrams. A big backwards jump or a long gap means the app restarted.
+        bool restarted = now - _lastPacketTicks > 2000 || unchecked(_lastSeq - seq) > 100_000;
+        if (!restarted && unchecked((int)(seq - _lastSeq)) <= 0)
+            return false;
+        _lastSeq = seq;
+        _lastPacketTicks = now;
+
+        for (int i = 0; i < count; i++)
+        {
+            var s = b.AsSpan(HeaderSize + i * SampleSize, SampleSize);
+            var kind = (PenKind)s[0];
+            if (kind == PenKind.Hello) { hello = true; continue; }
+            if (kind > PenKind.Out) continue;
+            samples.Add(new PenSample(
+                kind,
+                BinaryPrimitives.ReadSingleLittleEndian(s[4..]),
+                BinaryPrimitives.ReadSingleLittleEndian(s[8..]),
+                Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(s[12..]), (ushort)1024),
+                (sbyte)s[2],
+                (sbyte)s[3],
+                (s[1] & 0x01) != 0,
+                BinaryPrimitives.ReadUInt32LittleEndian(s[16..]),
+                (s[1] & 0x80) != 0));
+        }
+        return true;
     }
 
     byte[] HelloReply()
@@ -130,16 +130,5 @@ public sealed class UdpReceiver
         BinaryPrimitives.WriteUInt16LittleEndian(reply.AsSpan(4), (ushort)_monitor.Width);
         BinaryPrimitives.WriteUInt16LittleEndian(reply.AsSpan(6), (ushort)_monitor.Height);
         return reply;
-    }
-
-    /// <summary>Never leave the pen stuck down if the "up" packets got lost or Wi-Fi dropped.</summary>
-    void Watchdog()
-    {
-        lock (_lock)
-        {
-            long idle = Environment.TickCount64 - _lastPenPacketTicks;
-            if (_pen.InContact && idle > 250) _pen.Lift(_eraser);
-            if (_pen.InRange && idle > 1000) _pen.Leave(_eraser);
-        }
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CoreGraphics
+import QuartzCore
 
 /// Sends pen samples to StylusHost over UDP.
 /// Wire format: see windows/StylusHost/UdpReceiver.cs (keep the two in sync).
@@ -11,16 +12,24 @@ final class PenSender: ObservableObject {
 
     struct Sample {
         var kind: Kind
-        var x: Float          // 0...1 across the active area
-        var y: Float
-        var pressure: UInt16  // 0...1024
-        var tiltX: Int8       // degrees
-        var tiltY: Int8
-        var eraser: Bool
+        var x: Float = 0          // 0...1 across the active area
+        var y: Float = 0
+        var pressure: UInt16 = 0  // 0...1024
+        var tiltX: Int8 = 0       // degrees
+        var tiltY: Int8 = 0
+        var eraser = false
+        /// When the sample was taken, on the CACurrentMediaTime / UITouch.timestamp clock.
+        var timestamp: TimeInterval = CACurrentMediaTime()
+        /// True when `timestamp` is the hardware capture time (Pencil touches), false when it is just
+        /// "now" (hover, keep-alive). Only captured samples are paced by the host.
+        var captured = false
     }
 
     static let magic: UInt16 = 0x5053
-    static let version: UInt8 = 1
+    static let version: UInt8 = 2
+    static let headerSize = 8
+    static let sampleSize = 20
+    static let maxSamplesPerDatagram = 64
 
     /// The PC monitor's size, learned from the host's reply. The pad uses it to shape the active area.
     @Published private(set) var monitorSize: CGSize?
@@ -60,7 +69,10 @@ final class PenSender: ObservableObject {
         connection = conn
         receive(on: conn)
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        // 20 Hz: hellos keep the Wi-Fi radio out of power save and let the host track clock offset.
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     func disconnect() {
@@ -71,32 +83,41 @@ final class PenSender: ObservableObject {
         connected = false
     }
 
-    func send(_ sample: Sample) {
-        lastSample = sample
-        transmit(sample)
-        if sample.kind == .up || sample.kind == .out {
-            // Repeat end-of-stroke packets so one lost datagram can't leave the pen down.
-            // They share a sequence number, so the host ignores the extras.
-            let data = encode(sample, seq: seq)
+    /// Sends samples (e.g. all coalesced touches of one frame) in one datagram.
+    func send(_ samples: [Sample]) {
+        guard let last = samples.last else { return }
+        lastSample = last
+        lastSendTime = Date()
+        var start = 0
+        while start < samples.count {
+            let chunk = samples[start..<min(start + Self.maxSamplesPerDatagram, samples.count)]
+            seq &+= 1
+            let data = encode(chunk, seq: seq)
             connection?.send(content: data, completion: .idempotent)
-            connection?.send(content: data, completion: .idempotent)
+            if chunk.contains(where: { $0.kind == .up || $0.kind == .out }) {
+                // Repeat end-of-stroke datagrams so one lost packet can't leave the pen down.
+                // Same sequence number, so the host ignores the extras.
+                connection?.send(content: data, completion: .idempotent)
+                connection?.send(content: data, completion: .idempotent)
+            }
+            start += Self.maxSamplesPerDatagram
         }
     }
 
+    func send(_ sample: Sample) { send([sample]) }
+
     // MARK: - Private
 
-    private var tickCount = 0
-
     private func tick() {
-        tickCount += 1
-        if tickCount % 10 == 0 { sendHello() }
+        sendHello()
 
         // A Pencil held perfectly still produces no touch events; repeat the last state so the
         // host's watchdog (250 ms) doesn't lift the pen.
-        if let s = lastSample, s.kind != .up, s.kind != .out, Date().timeIntervalSince(lastSendTime) > 0.1 {
-            var repeatSample = s
-            if repeatSample.kind == .down { repeatSample.kind = .move }
-            transmit(repeatSample)
+        if var s = lastSample, s.kind != .up, s.kind != .out, Date().timeIntervalSince(lastSendTime) > 0.1 {
+            if s.kind == .down { s.kind = .move }
+            s.timestamp = CACurrentMediaTime()
+            s.captured = false
+            send(s)
         }
 
         let isConnected = Date().timeIntervalSince(lastReplyTime) < 3
@@ -104,29 +125,30 @@ final class PenSender: ObservableObject {
     }
 
     private func sendHello() {
-        let hello = Sample(kind: .hello, x: 0, y: 0, pressure: 0, tiltX: 0, tiltY: 0, eraser: false)
-        transmit(hello, remember: false)
-    }
-
-    private func transmit(_ sample: Sample, remember: Bool = true) {
         seq &+= 1
-        if remember { lastSendTime = Date() }
-        connection?.send(content: encode(sample, seq: seq), completion: .idempotent)
+        connection?.send(content: encode([Sample(kind: .hello)][...], seq: seq), completion: .idempotent)
     }
 
-    private func encode(_ s: Sample, seq: UInt32) -> Data {
-        var d = Data(count: 24)
+    private func encode(_ samples: ArraySlice<Sample>, seq: UInt32) -> Data {
+        var d = Data(count: Self.headerSize + Self.sampleSize * samples.count)
         d.withUnsafeMutableBytes { p in
             p.storeBytes(of: Self.magic.littleEndian, toByteOffset: 0, as: UInt16.self)
             p.storeBytes(of: Self.version, toByteOffset: 2, as: UInt8.self)
-            p.storeBytes(of: s.kind.rawValue, toByteOffset: 3, as: UInt8.self)
+            p.storeBytes(of: UInt8(samples.count), toByteOffset: 3, as: UInt8.self)
             p.storeBytes(of: seq.littleEndian, toByteOffset: 4, as: UInt32.self)
-            p.storeBytes(of: s.x.bitPattern.littleEndian, toByteOffset: 8, as: UInt32.self)
-            p.storeBytes(of: s.y.bitPattern.littleEndian, toByteOffset: 12, as: UInt32.self)
-            p.storeBytes(of: s.pressure.littleEndian, toByteOffset: 16, as: UInt16.self)
-            p.storeBytes(of: s.tiltX, toByteOffset: 18, as: Int8.self)
-            p.storeBytes(of: s.tiltY, toByteOffset: 19, as: Int8.self)
-            p.storeBytes(of: UInt8(s.eraser ? 1 : 0), toByteOffset: 20, as: UInt8.self)
+            for (i, s) in samples.enumerated() {
+                let o = Self.headerSize + i * Self.sampleSize
+                let micros = UInt32(truncatingIfNeeded: Int64(s.timestamp * 1_000_000))
+                p.storeBytes(of: s.kind.rawValue, toByteOffset: o, as: UInt8.self)
+                let flags: UInt8 = (s.eraser ? 0x01 : 0) | (s.captured ? 0x80 : 0)
+                p.storeBytes(of: flags, toByteOffset: o + 1, as: UInt8.self)
+                p.storeBytes(of: s.tiltX, toByteOffset: o + 2, as: Int8.self)
+                p.storeBytes(of: s.tiltY, toByteOffset: o + 3, as: Int8.self)
+                p.storeBytes(of: s.x.bitPattern.littleEndian, toByteOffset: o + 4, as: UInt32.self)
+                p.storeBytes(of: s.y.bitPattern.littleEndian, toByteOffset: o + 8, as: UInt32.self)
+                p.storeBytes(of: s.pressure.littleEndian, toByteOffset: o + 12, as: UInt16.self)
+                p.storeBytes(of: micros.littleEndian, toByteOffset: o + 16, as: UInt32.self)
+            }
         }
         return d
     }
