@@ -1,0 +1,35 @@
+name: StylusPad
+options:
+  bundleIdPrefix: com.stylus
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "2"          # iPad only
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  StylusPad:
+    type: application
+    platform: iOS
+    sources: [StylusPad]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.stylus.pad
+        GENERATE_INFOPLIST_FILE: NO
+    info:
+      path: StylusPad/Info.plist
+      properties:
+        CFBundleDisplayName: StylusPad
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: StylusPad sends Apple Pencil input to the StylusHost program on your PC.
+    scheme: {}

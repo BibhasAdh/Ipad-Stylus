@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+ios/StylusPad.xcodeproj/
+ios/StylusPad/Info.plist
+ios/build/
+ios/Payload/
+*.ipa
